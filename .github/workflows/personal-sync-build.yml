@@ -89,6 +89,7 @@ jobs:
           tests/browser-service.test.ts tests/progress-sync-controller.test.mjs tests/progress-sync-engine.test.mjs
           tests/progress-sync-shutdown.test.ts tests/server-title-guard.test.ts tests/desktop-platform.test.ts
           tests/desktop-dev-startup.test.ts tests/browser-service-lifetime.test.ts tests/automatic-updates.test.ts
+          tests/render-update-settings.test.tsx
       - run: npm run build
       - run: node scripts/smoke-provider-runtime.mjs
       - run: node scripts/build-server.mjs
