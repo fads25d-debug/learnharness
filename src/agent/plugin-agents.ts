@@ -1,3 +1,4 @@
+import { acquireProgressActor, drainingMessage, progressDraining } from "./progress-actors.ts";
 import { randomUUID } from "node:crypto";
 import { Agent, type AgentMessage, type AgentTool } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, JsonValue, ToolResultMessage, Usage } from "@earendil-works/pi-ai";
@@ -139,6 +140,8 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 	};
 	const launch = (s: Session, d: PluginAgentDefinition, purpose: PluginCallPurpose) => {
 		const run: Run = { controller: new AbortController(), cancelled: false };
+		const release = acquireProgressActor(() => cancel(s));
+		if (!release) throw new Error(drainingMessage);
 		s.run = run; // Reserve the writer before engine resolution or any other await.
 		const active = () => {
 			if (disposed || run.cancelled || run.controller.signal.aborted || s.poisoned || definitions.get(d.id) !== d) {
@@ -256,7 +259,7 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 				if (s.run === run) s.run = undefined;
 				if (!disposed) { s.partial = undefined; notify(s); }
 			}
-		})();
+		})().finally(release);
 	};
 	const accept = (s: Session, options: PluginAgentInputOptions) => {
 		open();
@@ -265,6 +268,7 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 		if (s.poisoned) throw s.poisoned;
 		definition(s);
 		if (s.record.acceptedInputs.includes(options.requestId)) return false;
+		if (progressDraining()) throw new Error(drainingMessage);
 		if (s.run) throw new Error("Plugin agent session is busy");
 		return true;
 	};
@@ -299,6 +303,7 @@ export function createPluginAgentService(deps: PluginAgentServiceDeps): PluginAg
 			};
 		},
 		create(definitionId) {
+			if (progressDraining()) throw new Error(drainingMessage);
 			open(); identifier(definitionId, "definition id");
 			if (!definitions.has(definitionId)) throw new Error(`Plugin agent definition unavailable: ${definitionId}`);
 			const now = new Date().toISOString();

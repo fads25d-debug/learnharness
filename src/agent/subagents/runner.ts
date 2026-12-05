@@ -21,7 +21,8 @@ import {
 	type VisualResult,
 	type VisualToolInput,
 } from "../../core/contracts.ts";
-import { registerJobAbort, unregisterJobAbort } from "./aborts.ts";
+import { fireJobAbort, registerJobAbort, unregisterJobAbort } from "./aborts.ts";
+import { acquireProgressActor, drainingMessage } from "../progress-actors.ts";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -69,8 +70,8 @@ export const pdfModelOverride: { current?: PiEngine } = {};
 type JobToolInput = ResearchToolInput | DemoToolInput | VisualToolInput | PdfToolInput;
 
 export interface JobRunnerDeps {
-	chatStore: ChatStore;
-	jobStore: JobStore;
+	chatStore: Pick<ChatStore, "getChat" | "saveImageSnapshot">;
+	jobStore: Pick<JobStore, "getJob" | "updateJob">;
 	/**
 	 * Hand a finished job's steer to the session delivery registry. The
 	 * promise tracks durable marker acceptance, but the worker never waits
@@ -547,7 +548,19 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 		}
 	}
 
-	return { runJob };
+	return {
+		async runJob(jobId, input) {
+			const release = acquireProgressActor(() => {
+				try {
+					if (stillRunning(jobId)) jobStore.updateJob(jobId, { status: "error", activity: "interrupted",
+						error: drainingMessage, delivery: { kind: "failure", status: "pending" } });
+				} finally { fireJobAbort(jobId); }
+			});
+			if (!release) return; // a pre-existing orphan remains eligible for normal recovery
+			try { await runJob(jobId, input); }
+			finally { release(); }
+		},
+	};
 }
 
 // ─── module-level pure helpers ──────────────────────────────────────────────

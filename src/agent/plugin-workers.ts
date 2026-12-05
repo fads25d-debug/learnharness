@@ -1,3 +1,4 @@
+import { acquireProgressActor, drainingMessage } from "./progress-actors.ts";
 import { randomUUID } from "node:crypto";
 import type { AgentEvent, AgentTool } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, Usage } from "@earendil-works/pi-ai";
@@ -41,14 +42,6 @@ function json(value: unknown): unknown {
 function freeze<T>(value: T): T {
 	if (value && typeof value === "object") { for (const child of Object.values(value)) freeze(child); Object.freeze(value); }
 	return value;
-}
-async function abortable<T>(value: T | Promise<T>, signal: AbortSignal): Promise<T> {
-	const error = () => Object.assign(new Error("Task execution aborted"), { name: "AbortError" });
-	if (signal.aborted) throw error();
-	let abort!: () => void;
-	const cancelled = new Promise<never>((_resolve, reject) => { abort = () => reject(error()); signal.addEventListener("abort", abort, { once: true }); });
-	try { return await Promise.race([Promise.resolve(value), cancelled]); }
-	finally { signal.removeEventListener("abort", abort); }
 }
 const canonical = (value: unknown): string => JSON.stringify(value, (_k, v) => v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : v);
 function acceptedOptions(value: PluginWorkerStartOptions): PluginWorkerStartOptions {
@@ -159,7 +152,9 @@ export function createPluginWorkerService(deps: PluginWorkerServiceDeps): Plugin
 			if (disposed || terminal(t.record)) return;
 			commit(t, { ...t.record, status: "running", activity: "starting" });
 			active();
-			const engine = await abortable(deps.engineFor(clone(t.record.model), t.record.purpose, clone(t.record.options)), t.controller.signal);
+			// Cancellation immediately closes the public task. Keep execution
+			// owned until the provider setup itself settles.
+			const engine = await deps.engineFor(clone(t.record.model), t.record.purpose, clone(t.record.options));
 			active();
 			const context: PluginWorkerContext = Object.freeze({ taskId: t.record.id, input: freeze(json(t.record.input)), signal: t.controller.signal });
 			const resultValidator = validatePluginSchema(d.resultSchema);
@@ -270,9 +265,15 @@ export function createPluginWorkerService(deps: PluginWorkerServiceDeps): Plugin
 			const record: PluginTaskRecord = { ...options, version: 1, id: randomUUID(), definitionId, createdAt: now, updatedAt: now, status: "queued", messages: [{ role: "user", content: options.prompt, timestamp: Date.now() }], turns: 0 };
 			// A post-rename fsync failure has an uncertain durable outcome. Stop
 			// further acceptance rather than risking duplicate request identities.
+			const t: Task = { record, controller: new AbortController(), listeners: new Set(), waiters: new Set() };
+			const release = acquireProgressActor(() => {
+				try { finish(t, "interrupted", { code: "interrupted", message: drainingMessage }); }
+				finally { t.controller.abort(); }
+			});
+			if (!release) throw new Error(drainingMessage);
 			try { deps.store.save(clone(record)); }
-			catch (error) { acceptanceError = new Error(`Plugin task acceptance storage failed: ${text(error)}`); throw acceptanceError; }
-			const t: Task = { record, controller: new AbortController(), listeners: new Set(), waiters: new Set() }; tasks.set(record.id, t);
+			catch (error) { release(); acceptanceError = new Error(`Plugin task acceptance storage failed: ${text(error)}`); throw acceptanceError; }
+			tasks.set(record.id, t);
 			if (options.timeoutMs !== undefined) {
 				const schedule = () => {
 					const remaining = options.timeoutMs! - (Date.now() - Date.parse(record.createdAt));
@@ -285,7 +286,7 @@ export function createPluginWorkerService(deps: PluginWorkerServiceDeps): Plugin
 				};
 				schedule();
 			}
-			notify(t); queueMicrotask(() => { void execute(t, d); });
+			notify(t); queueMicrotask(() => { void execute(t, d).finally(release); });
 			return snapshot(t);
 		},
 		list() { return [...tasks.values()].map(snapshot); },

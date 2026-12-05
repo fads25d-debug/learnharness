@@ -24,7 +24,7 @@
  *     would shadow every settings-page key change until restart.
  */
 
-const { app, BrowserWindow, Menu, ipcMain, nativeTheme, session, shell, dialog } = require("electron");
+const { app, BrowserWindow, Menu, Notification, ipcMain, nativeTheme, session, shell, dialog } = require("electron");
 const { pickAttachmentPath } = require("./attachment-picker.cjs");
 const { createChatGPT, fileStore } = require("./chatgpt.cjs");
 const { attachChatGPTChild, trustedSender, chatGPTControl } = require("./chatgpt-ipc.cjs");
@@ -33,10 +33,11 @@ const { attachSubscriptionChild, subscriptionControl } = require("./subscription
 const { desktopAPIHeaders } = require("./desktop-api.cjs");
 const { repointDesktopEntries } = require("./desktop-entry.cjs");
 const { openWebSubscriptionBrowser } = require("./web-subscription-browser.cjs");
-const { randomBytes } = require("node:crypto");
+const forkConfig = require("./progress-sync/fork-config.json");
+const { randomBytes, randomUUID } = require("node:crypto");
+const { pathToFileURL } = require("node:url");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
-const http = require("node:http");
 const net = require("node:net");
 const path = require("node:path");
 
@@ -60,12 +61,13 @@ const DATA_DIR = () => path.join(app.getPath("userData"), "data");
 // it current after live saves. This helper needs no compiled server bundle.
 const { normalizeAppearance, themeSourceFor, serverDataDir, readAppearance, chromeColors } = require("./appearance-chrome.cjs");
 let appearance = normalizeAppearance(null);
+const windowsSyncMenu = process.platform === "win32" && forkConfig.nativeProgressSync && !process.env.LH_DEV_URL;
 
 function applyChrome(win) {
 	if (win.isDestroyed()) return;
 	const colors = chromeColors(appearance);
 	win.setBackgroundColor(colors.color);
-	if (process.platform !== "darwin") win.setTitleBarOverlay(colors);
+	if (process.platform !== "darwin" && !windowsSyncMenu) win.setTitleBarOverlay(colors);
 }
 
 /** The packaged standalone server (extraResources → Resources/server).
@@ -149,6 +151,7 @@ if (process.argv.includes("--browser-service")) {
 }
 
 let serverProcess = null;
+let retiringOnDisconnect = null;
 let chatgpt = null;
 let chatgptChild = null;
 let subscriptions = null;
@@ -156,6 +159,7 @@ let subscriptionChild = null;
 // Per-launch request capability, never OAuth tokens and never renderer state.
 let desktopAPISecret = null;
 let reopenWindow = null;
+let nativeSync = null;
 const trustedAppWindows = new Set();
 
 // A GUI shell must never die to a stray exception (EPIPE dialogs, a race
@@ -212,15 +216,17 @@ function log(line) {
 	}
 }
 
-function startServer(port) {
+function startServer(port, onSpawn) {
 	return new Promise((resolve, reject) => {
+		const { authorizeServer, clearServerOwner } = require("./progress-sync/bridge.cjs");
+		const nonce = randomUUID();
 		const child = spawn(
 			process.execPath,
-			// Only the macOS backend needs this: Next's native title setter
-			// otherwise checks this Node-mode process in as a foreground app.
-			process.platform === "darwin"
-				? ["--require", path.join(process.resourcesPath, "server-title-guard.cjs"), serverEntry()]
-				: [serverEntry()],
+			[
+				...(process.platform === "darwin" ? ["--require", path.join(process.resourcesPath, "server-title-guard.cjs")] : []),
+				"--require", path.join(process.resourcesPath, "progress-sync-ingress.cjs"),
+				"--import", pathToFileURL(path.join(process.resourcesPath, "progress-sync-owner.mjs")).href, serverEntry(),
+			],
 			{
 				cwd: path.dirname(serverEntry()),
 				env: {
@@ -235,11 +241,17 @@ function startServer(port) {
 					// settings-page key change until restart; env wins over file).
 					LH_AUTH_FILE: AUTH_FILE(),
 					LH_DESKTOP_SERVER: "1",
+					LH_PROGRESS_SYNC_DESKTOP: "1",
+					LH_PROGRESS_SYNC_OWNER: nonce,
 					LH_DESKTOP_API_SECRET: desktopAPISecret,
 				},
 				stdio: ["ignore", "pipe", "pipe", "ipc"],
 			},
 		);
+		// Record a possible writer before ownership/admission. Even if its exit
+		// handler clears serverProcess before readiness fails, the controller
+		// still needs evidence of drain and exit before it can checkpoint.
+		if (Number.isSafeInteger(child.pid) && child.pid > 0) onSpawn?.(child);
 		serverProcess = child;
 		chatgptChild = attachChatGPTChild(child, chatgpt);
 		subscriptionChild = attachSubscriptionChild(child, subscriptions);
@@ -247,6 +259,7 @@ function startServer(port) {
 		child.stdout.on("data", fwd);
 		child.stderr.on("data", fwd);
 		child.on("exit", (code, signal) => {
+			clearServerOwner(app.getPath("userData"), nonce);
 			log(`server exited (code=${code} signal=${signal})`);
 			serverProcess = null;
 			chatgptChild?.dispose();
@@ -256,31 +269,33 @@ function startServer(port) {
 			chatgpt?.close();
 			subscriptions?.close();
 		});
-		resolve(child);
+		child.once("error", reject);
+		try {
+			authorizeServer(app.getPath("userData"), child, nonce).then(() => resolve(child), reject);
+		} catch (error) {
+			if (!child.pid) serverProcess = null;
+			child.kill();
+			reject(error);
+		}
 	});
 }
 
-/** No "ready" event exists — poll until the server answers (docs-confirmed). */
-function waitUntilUp(url, tries = 150) {
-	return new Promise((resolve, reject) => {
-		const attempt = (n) => {
-			const req = http.get(url, (res) => {
-				res.resume();
-				resolve(res.statusCode !== undefined);
-			});
-			req.on("error", () => {
-				if (n <= 0) reject(new Error(`server never answered on ${url}`));
-				else setTimeout(() => attempt(n - 1), 200);
-			});
-		};
-		attempt(tries);
-	});
+function waitUntilUp(url, options) {
+	return require("./dev-server-readiness.cjs").waitForOwnedServer(url, options);
+}
+
+function releaseStartingServer(child) {
+	// No learning window opened. If readiness was cancelled and this child
+	// cannot confirm drain, its disconnect hook owns the remaining writes.
+	// Keep the PID record until actual exit, including across GUI shutdown.
+	retiringOnDisconnect = child;
+	if (child.connected) child.disconnect();
 }
 
 function killServer() {
 	chatgpt?.close();
 	subscriptions?.close();
-	if (!serverProcess) return;
+	if (!serverProcess || serverProcess === retiringOnDisconnect) return;
 	const child = serverProcess;
 	serverProcess = null;
 	child.kill("SIGTERM");
@@ -334,6 +349,7 @@ function createWindow(url, beforeLoad) {
 		// Dragging comes from the renderer's .lh-drag bands (app/globals.css).
 		...(process.platform === "darwin"
 			? { titleBarStyle: "hiddenInset", trafficLightPosition: { x: 16, y: 22.5 } }
+			: windowsSyncMenu ? { autoHideMenuBar: false }
 			: {
 				titleBarStyle: "hidden",
 				// Native min/max/close on the right, at the OS's compact default
@@ -481,7 +497,8 @@ function reportUpdateStatus(status, version = null) {
 	try {
 		// A later check/error must not hide an update already staged for quit.
 		if (updateState.status === "downloaded" && status !== "downloaded") return;
-		updateState = { status, version: typeof version === "string" ? version : null, revision: updateState.revision + 1 };
+		updateState = { status, version: typeof version === "string" ? version : null, revision: updateState.revision + 1,
+			...(status === "disabled" && !forkConfig.upstreamUpdates ? { disabledReason: "personal-build" } : {}) };
 		for (const win of BrowserWindow.getAllWindows()) {
 			try {
 				win.webContents.send("lh:update-status", updateState);
@@ -528,6 +545,7 @@ function checkForUpdates({ manual = false } = {}) {
 }
 
 function installUpdateNow() {
+	if (!forkConfig.upstreamUpdates) return;
 	// Kill the server BEFORE the quit-and-install (see block comment).
 	try {
 		killServer();
@@ -538,6 +556,11 @@ function installUpdateNow() {
 }
 
 function setupAutoUpdater() {
+	if (!forkConfig.upstreamUpdates) {
+		log("auto-update: upstream updates disabled for the personal progress-sync build");
+		reportUpdateStatus("disabled");
+		return;
+	}
 	if (!app.isPackaged) {
 		log("auto-update: dev build — updater disabled");
 		reportUpdateStatus("disabled");
@@ -638,7 +661,8 @@ function installMenu() {
 			submenu: [
 				{ role: "about" },
 				// Manual checks report their result in Settings → General.
-				{ label: "Check for Updates…", click: () => checkForUpdatesFromMenu() },
+				forkConfig.upstreamUpdates ? { label: "Check for Updates…", click: () => checkForUpdatesFromMenu() }
+					: { label: forkConfig.buildLabel + " · upstream updates disabled", enabled: false },
 				{ type: "separator" },
 				{ role: "hide" },
 				{ role: "hideOthers" },
@@ -676,25 +700,86 @@ function installMenu() {
 				{ role: "togglefullscreen" },
 			],
 		},
+		...(nativeSync ? [nativeSync.menu] : []),
 		{ role: "windowMenu" },
 	];
 	Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+async function startOwnedServices(url, signal, onSpawn) {
+	signal?.throwIfAborted();
+	chatgpt = createChatGPT({
+		store: fileStore(path.join(app.getPath("userData"), "chatgpt-credentials.json")),
+		openExternal: (target) => shell.openExternal(target),
+		onChange: (value) => {
+			chatgptChild?.send(value);
+			for (const win of BrowserWindow.getAllWindows()) win.webContents.send("lh:chatgpt:changed");
+		},
+	});
+	subscriptions = createSubscriptions({
+		directory: app.getPath("userData"),
+		loadSDK: () => loadSubscriptionSDK(path.dirname(serverEntry())),
+		openExternal: (target) => shell.openExternal(target),
+		onChange: (snapshot) => {
+			subscriptionChild?.send(snapshot);
+			for (const win of BrowserWindow.getAllWindows()) win.webContents.send("lh:subscriptions:changed");
+		},
+	});
+	if (signal) {
+		let cancel;
+		try {
+			await Promise.race([subscriptions.ready, new Promise((_, reject) => {
+				cancel = () => reject(signal.reason);
+				signal.addEventListener("abort", cancel, { once: true });
+				if (signal.aborted) cancel();
+			})]);
+		} finally { signal.removeEventListener("abort", cancel); }
+		signal.throwIfAborted();
+	} else await subscriptions.ready;
+	log(`starting server: ${serverEntry()}`);
+	log(`data dir: ${DATA_DIR()}${fs.existsSync(AUTH_FILE()) ? " · auth.json: present" : " · auth.json: ABSENT (no BYOK keys yet)"}`);
+	await startServer(new URL(url).port, onSpawn);
+	await waitUntilUp(url, { signal });
+	log(`server up: ${url}`);
+}
+
 async function main() {
+	let leaving = false;
+	let pendingQuit = false;
 	app.on("window-all-closed", () => {
-		chatgpt?.pause();
-		subscriptions?.pause();
+		if (nativeSync && (pendingQuit || !reopenWindow)) return;
 		// macOS convention: the app stays resident, reactivated from the Dock.
 		if (process.platform !== "darwin") app.quit();
+		else if (!pendingQuit) {
+			chatgpt?.pause();
+			subscriptions?.pause();
+		}
 	});
 
 	// The child must not outlive us — cover every quit path.
-	app.on("before-quit", killServer);
+	app.on("before-quit", event => {
+		if (leaving || !nativeSync) {
+			leaving = true;
+			killServer();
+			return;
+		}
+		event.preventDefault();
+		if (pendingQuit) return;
+		pendingQuit = true;
+		void nativeSync.controller.quit().then(complete => {
+			if (complete) {
+				leaving = true;
+				app.quit();
+			}
+		}).catch(() => {
+			dialog.showErrorBox("Progress Sync", "Shutdown could not finish. Check Sync status and retry quitting.");
+		}).finally(() => { pendingQuit = false; });
+	});
 	process.on("exit", killServer);
 	process.on("SIGHUP", killServer);
 
 	await app.whenReady();
+	if (leaving) return;
 
 	// Read the same record/custom theme the server uses before constructing
 	// any native window, including the external development shell.
@@ -702,14 +787,13 @@ async function main() {
 		devUrl: process.env.LH_DEV_URL, env: process.env,
 		packagedDataDir: DATA_DIR(), repoRoot: path.join(__dirname, ".."),
 	});
-	appearance = readAppearance(dataDir);
-	nativeTheme.themeSource = themeSourceFor(appearance.mode);
 
 	// Dev mode: point at a running `next dev` server (LH_DEV_URL) — no
 	// spawn, no packaging, full HMR. The rest of this shell still applies
 	// (guards, menu, single instance).
 	const devUrl = process.env.LH_DEV_URL;
 	const url = devUrl ?? `http://127.0.0.1:${await freePort()}`;
+	if (leaving) return;
 	if (!devUrl) {
 		desktopAPISecret = randomBytes(32).toString("hex");
 		const ownedOrigin = new URL(url).origin;
@@ -717,29 +801,34 @@ async function main() {
 		session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ["<all_urls>"] }, (details, callback) => {
 			callback({ requestHeaders: desktopAPIHeaders(details, ownedOrigin, desktopAPISecret, [...trustedAppWindows]) });
 		});
-		chatgpt = createChatGPT({
-			store: fileStore(path.join(app.getPath("userData"), "chatgpt-credentials.json")),
-			openExternal: (target) => shell.openExternal(target),
-			onChange: (value) => {
-				chatgptChild?.send(value);
-				for (const win of BrowserWindow.getAllWindows()) win.webContents.send("lh:chatgpt:changed");
-			},
-		});
-		subscriptions = createSubscriptions({
-			directory: app.getPath("userData"),
-			loadSDK: () => loadSubscriptionSDK(path.dirname(serverEntry())),
-			openExternal: (target) => shell.openExternal(target),
-			onChange: (snapshot) => {
-				subscriptionChild?.send(snapshot);
-				for (const win of BrowserWindow.getAllWindows()) win.webContents.send("lh:subscriptions:changed");
-			},
-		});
-		await subscriptions.ready;
-		log(`starting server: ${serverEntry()}`);
-		log(`data dir: ${DATA_DIR()}${fs.existsSync(AUTH_FILE()) ? " · auth.json: present" : " · auth.json: ABSENT (no BYOK keys yet)"}`);
-		await startServer(new URL(url).port);
-		await waitUntilUp(url);
-		log(`server up: ${url}`);
+		if (forkConfig.nativeProgressSync) {
+			try {
+				const { createDesktopSync } = require("./progress-sync/bridge.cjs");
+				nativeSync = createDesktopSync({ app, dialog, shell, BrowserWindow, Notification, dataDir,
+					workerPath: app.isPackaged ? path.join(process.resourcesPath, "progress-sync", "worker.mjs")
+						: path.join(__dirname, "progress-sync", "worker.mjs"),
+					startServer: (signal, onSpawn) => startOwnedServices(url, signal, onSpawn), child: () => serverProcess, releaseStartingServer,
+					restoreWindow(restarted) {
+						const win = BrowserWindow.getAllWindows()[0];
+						if (!win) reopenWindow?.();
+						else {
+							if (restarted) void win.loadURL(url);
+							if (win.isMinimized()) win.restore();
+							win.show();
+							win.focus();
+						}
+					},
+				});
+				if (!await nativeSync.controller.start()) {
+					if (!pendingQuit) app.quit();
+					return;
+				}
+			} catch {
+				dialog.showErrorBox("Progress Sync", "The desktop profile could not start safely. Check the sync configuration and desktop logs.");
+				app.exit(1);
+				return;
+			}
+		} else await startOwnedServices(url);
 	} else {
 		log(`dev mode: ${devUrl} — waiting for server`);
 		const { waitForDevServer } = require("./dev-server-readiness.cjs");
@@ -760,6 +849,9 @@ async function main() {
 			app.removeListener("before-quit", cancelStartup);
 		}
 	}
+
+	appearance = readAppearance(dataDir);
+	nativeTheme.themeSource = themeSourceFor(appearance.mode);
 
 	// Renderer controls contain no token/URL/code operation. The separate server
 	// child is the only recipient of credential leases over inherited IPC.
@@ -847,7 +939,7 @@ async function main() {
 	});
 	reopenWindow = () => { chatgpt?.resume(); subscriptions?.resume(); return createWindow(url); };
 	app.on("activate", () => {
-		if (BrowserWindow.getAllWindows().length === 0) reopenWindow();
+		if (!pendingQuit && BrowserWindow.getAllWindows().length === 0) reopenWindow();
 	});
 	createWindow(url, firstWindow => {
 		const fromFirstWindow = event => !firstWindow.isDestroyed() && event.sender === firstWindow.webContents &&

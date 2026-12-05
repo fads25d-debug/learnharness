@@ -1,6 +1,6 @@
 # Native GitHub progress synchronization
 
-Status: proposal for approval; no product code changed.
+Status: approved by the user on 2026-12-05, including offline learning and automatic deferred upload.
 
 ## Intent
 
@@ -18,7 +18,7 @@ The application-code fork is public, matching upstream. No learning records, pri
 2. Before starting the owned Next server, inspect remote state. Publish previously unsent local work only when the remote has not diverged, then restore newer remote data with a local backup. Start teaching only after the startup decision completes.
 3. Before a normal application quit, block new work, request cancellation and settlement of active operations, wait for persistent writes, stop the owned server, then capture and publish the final snapshot. A bounded shutdown must not present unfinished writes as successfully synchronized. An OS crash or power loss is recovered from the saved local state on the next launch.
 4. Preserve macOS window conventions: synchronization on exit means Cmd+Q or Quit, not merely the red window-close button. Reopening from the Dock must not restore data while an owned server is writing.
-5. On network failure, retain all local work and a pending-sync marker. The startup offline policy is awaiting the user's choice. If offline learning is enabled, display that cloud state could not be checked and retry safely when connectivity returns or on the next launch. A conflict is never silently merged, overwritten or force-pushed.
+5. On network failure, retain all local work and a pending-sync marker. Allow offline learning, display that cloud state could not be checked, and automatically retry the immutable pending snapshot when connectivity returns. A lightweight helper may continue delivering an existing snapshot after the GUI quits; it must never capture/restore live app files. After an OS restart, retry on the next app launch. A conflict is never silently merged, overwritten or force-pushed.
 6. Transfer the existing allowlisted snapshot: chats, graph, prompts, core-plugin data, portable model/prompt preferences and the four learning-profile files. Exclude credentials, executable plugins, runtime jobs, logs and caches. Preserve local-only settings and authentication. Reuse checksum/path/secret checks and transactional recovery already tested in the transfer tool.
 7. Preserve the existing learning profile and shared instructions. Separate snapshot data compatibility from the personal build identifier, so adopting the fork does not incorrectly look like an incompatible data upgrade.
 8. Personal builds must not automatically replace themselves with upstream official releases. Keep a distinct fork release/update channel; until that channel exists, disable automatic installation from upstream in the personal build and show the reason in settings.
@@ -34,7 +34,7 @@ Base the implementation on stable upstream v0.8.0 in branch `codex/github-auto-s
 - Build and platform checks must pass before replacing either installed app. Preserve a data backup and the existing working transfer tool throughout the transition.
 - Completion requires installable artifacts, verified settings/auth preservation and a real two-machine launch/quit roundtrip. Passing synthetic tests alone is not completion.
 
-## Decisions requiring confirmation
+## Confirmed decisions
 
-- Offline startup: allow local learning and defer upload, or require successful synchronization before opening lessons. This question has been sent to the user.
-- Approve the proposed native workflow and macOS Cmd+Q exit semantics before product implementation, as required by the repository's AGENTS.md.
+- Allow offline learning and automatic deferred upload; user explicitly approved implementation.
+- Native lifecycle workflow and macOS Cmd+Q exit semantics were included in the approved design.

@@ -1,0 +1,142 @@
+name: Personal Sync builds
+
+on:
+  push:
+    branches: [codex/github-auto-sync]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: personal-sync-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEXT_TELEMETRY_DISABLED: "1"
+
+jobs:
+  quality:
+    name: Typecheck, tests and lint
+    if: github.ref == 'refs/heads/codex/github-auto-sync'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: npm
+      - run: npm ci
+      - run: npm run plugins:setup
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run lint
+
+  package:
+    name: Package ${{ matrix.platform }}
+    needs: quality
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            platform: mac-arm64
+            arch: arm64
+            builder_args: --mac dmg --arm64
+            runtime: dist/mac-arm64/LearnHarness.app/Contents/MacOS/LearnHarness
+            resources: dist/mac-arm64/LearnHarness.app/Contents/Resources
+            installer_suffix: mac-arm64.dmg
+          - os: windows-2025
+            platform: windows-x64
+            arch: x64
+            builder_args: --win nsis --x64
+            runtime: dist/win-unpacked/LearnHarness.exe
+            resources: dist/win-unpacked/resources
+            installer_suffix: windows-x64-setup.exe
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: npm
+      - name: Select Xcode for the Icon Composer asset
+        if: runner.os == 'macOS'
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - run: npm ci
+      - run: node node_modules/electron/install.js
+      - run: npm run plugins:setup
+      - name: Native renderers and progress lifecycle in Electron Node
+        env:
+          NODE_ENV: test
+          ELECTRON_RUN_AS_NODE: "1"
+          LH_DATA_DIR: ${{ runner.temp }}/lh-personal-native-data
+          LH_AUTH_FILE: ${{ runner.temp }}/lh-personal-native-auth.json
+        run: >-
+          node node_modules/electron/cli.js --import tsx --test --test-concurrency=1
+          tests/pdf-native-render.test.ts tests/pdf-ops.test.ts tests/svg-native-render.test.ts
+          tests/browser-service.test.ts tests/progress-sync-controller.test.mjs tests/progress-sync-engine.test.mjs
+          tests/progress-sync-shutdown.test.ts tests/server-title-guard.test.ts tests/desktop-platform.test.ts
+          tests/desktop-dev-startup.test.ts tests/browser-service-lifetime.test.ts tests/automatic-updates.test.ts
+      - run: npm run build
+      - run: node scripts/smoke-provider-runtime.mjs
+      - run: node scripts/build-server.mjs
+      - run: node scripts/smoke-server.mjs --electron
+      - name: Package personal installer
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: node node_modules/electron-builder/cli.js --config electron-builder.personal.yml ${{ matrix.builder_args }} --publish never
+      - name: Verify packaged providers, demo and progress lifecycle
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+          RESOURCES: ${{ matrix.resources }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          node scripts/smoke-provider-runtime.mjs --standalone "$RESOURCES/server/standalone"
+          node scripts/smoke-provider-runtime.mjs --standalone "$RESOURCES/server/standalone" --runtime "$RUNTIME"
+          node scripts/smoke-demo-runtime.mjs --standalone "$RESOURCES/server/standalone" --runtime "$RUNTIME" --browser
+          node scripts/smoke-personal-sync.mjs "$RUNTIME" "$RESOURCES" "$TARGET_ARCH"
+      - name: Record installer checksum and build identity
+        id: identity
+        env:
+          INSTALLER_SUFFIX: ${{ matrix.installer_suffix }}
+          TARGET_PLATFORM: ${{ matrix.platform }}
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          electron_version=$(node -p 'require("electron/package.json").version')
+          installer="LearnHarness-Sync-$version-$INSTALLER_SUFFIX"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          cd dist
+          test -s "$installer"
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            shasum -a 256 "$installer" > SHA256SUMS
+          else
+            sha256sum "$installer" > SHA256SUMS
+          fi
+          printf 'Build: LearnHarness Progress Sync\nVersion: %s\nPlatform: %s\nCommit: %s\nRun: %s\nAttempt: %s\nNode: %s\nElectron: %s\nInstaller: %s\n' \
+            "$version" "$TARGET_PLATFORM" "$GITHUB_SHA" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            "$(node --version)" "$electron_version" "$installer" > BUILD-IDENTITY.txt
+          printf 'installer=%s\n' "$installer" >> "$GITHUB_OUTPUT"
+      - name: Save personal installer and verification files
+        uses: actions/upload-artifact@v7
+        with:
+          name: LearnHarness-Sync-${{ matrix.platform }}
+          retention-days: 30
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            dist/${{ steps.identity.outputs.installer }}
+            dist/SHA256SUMS
+            dist/BUILD-IDENTITY.txt

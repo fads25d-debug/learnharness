@@ -1812,6 +1812,23 @@ function chunkyChat() {
 }
 
 describe("the chunked pipeline (extraction coverage)", () => {
+	it("chat cancellation stops later batches even when the aborted usage write fails", async () => {
+		const { chatId } = chunkyChat();
+		const ledgers = memoryLedgers();
+		let calls = 0, writes = 0;
+		const pipeline = createExtractionPipeline({
+			chatStore: { ...chatStore, appendExtractionUsage() { writes++; throw new Error("usage checkpoint failed"); } },
+			graphStore: ledgers, getChunkTokens: () => 4096,
+			engineFor: role => role === "auditor" ? submitModel("submit_review", { links: [] })
+				: fauxEngine([findingsStep(() => { if (++calls === 1) assert.equal(abortExtraction(chatId), true); })]),
+		});
+		await pipeline.runExtraction(chatId);
+		assert.equal(calls, 1, "an aborted source cannot dispatch a fresh controller for another batch");
+		assert.equal(writes, 1);
+		assert.equal(ledgers.readCoverage().length, 0);
+		assert.ok(extractionError(chatId), "the usage write failure remains visible through the sanitized error surface");
+	});
+
 	it("extracts uncovered messages in token-budgeted batches, checkpoints coverage per batch, and no-ops once covered", async () => {
 		const { chatId, record } = chunkyChat();
 		const ledgers = memoryLedgers();

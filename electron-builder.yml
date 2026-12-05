@@ -87,6 +87,17 @@ extraResources:
   # Attribution/license for the bounded local Pi cutoff-selector port.
   - from: docs/compaction-accounting.md
     to: licenses/pi-compaction.md
+  # Early Node preloads and the worker's ESM imports resolve outside ASAR.
+  - from: electron/progress-sync-ingress.cjs
+    to: progress-sync-ingress.cjs
+  - from: electron/progress-sync-owner.mjs
+    to: progress-sync-owner.mjs
+  - from: electron/progress-sync
+    to: progress-sync
+    filter:
+      - worker.mjs
+      - engine.mjs
+      - transfer.mjs
   # Copy from the PARENT dir (.next), not .next/standalone itself:
   # electron-builder hard-excludes a copy's root node_modules and the
   # default no-filter pattern is a literal path match (empirically both

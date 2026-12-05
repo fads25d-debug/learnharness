@@ -27,6 +27,7 @@
  * marker's id.
  */
 
+import { acquireProgressActor } from "../agent/progress-actors.ts";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Usage } from "@earendil-works/pi-ai";
 import {
@@ -59,10 +60,10 @@ const SUMMARIZER_SYSTEM_PROMPT =
 /** The one-shot summary call: zero tools, one turn, text out. The engine
  *  is the chat's own conversation engine (owner ruling: the session's
  *  model writes its own summary). Injectable for tests. */
-export type Summarizer = (prompt: string, engine: PiEngine) => Promise<{ summary: string; usage: Usage }>;
+export type Summarizer = (prompt: string, engine: PiEngine, signal?: AbortSignal) => Promise<{ summary: string; usage: Usage }>;
 
 /** The production summarizer over the sub-agent seam. */
-async function subagentSummarizer(prompt: string, engine: PiEngine): Promise<{ summary: string; usage: Usage }> {
+async function subagentSummarizer(prompt: string, engine: PiEngine, signal?: AbortSignal): Promise<{ summary: string; usage: Usage }> {
 	let usage: Usage = {
 		input: 0,
 		output: 0,
@@ -82,6 +83,7 @@ async function subagentSummarizer(prompt: string, engine: PiEngine): Promise<{ s
 		systemPrompt: SUMMARIZER_SYSTEM_PROMPT,
 		// Operational work for the foreground conversation, not a worker task.
 		bypassWorkerRequestAdmission: true,
+		abortSignal: signal,
 		onUsage: (u) => {
 			usage = u;
 		},
@@ -245,10 +247,14 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 		return;
 	}
 
+	const controller = new AbortController();
+	const release = acquireProgressActor(() => controller.abort());
+	if (!release) return;
 	emit("compaction-changed", { chatId, running: true });
 	try {
 		const summarize = deps.summarize ?? subagentSummarizer;
-		const { summary, usage } = await summarize(prompt, deps.engine);
+		const { summary, usage } = await summarize(prompt, deps.engine, controller.signal);
+		if (controller.signal.aborted) return;
 		const trimmed = summary.trim();
 		if (!trimmed) return; // an empty summary is a refusal artifact — leave the record honest
 
@@ -296,6 +302,7 @@ async function compact(deps: CompactionDeps, chatId: string): Promise<void> {
 		console.error(`[chat ${chatId}] compaction failed:`, err);
 	} finally {
 		emit("compaction-changed", { chatId, running: false });
+		release();
 	}
 }
 

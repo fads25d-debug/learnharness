@@ -2,6 +2,7 @@
  * behind #451's floating companion. One thread per explanation/check segment.
  * Every main request captures new raw activity across all threads. Delivery
  * is append-only; a live helper never delays the teacher. */
+import { acquireProgressActor, drainingMessage } from "../agent/progress-actors.ts";
 import { emit } from "../core/events.ts";
 import type { ChatRecord, SideChatMessage, SideChatThread } from "../core/contracts.ts";
 import type { ChatStore } from "../core/ports.ts";
@@ -118,10 +119,20 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 	}
 
 	async function ask(chatId: string, input: SideAskInput): Promise<Response> {
+		const controller = new AbortController();
+		const release = acquireProgressActor(() => controller.abort());
+		if (!release) return Response.json({ error: drainingMessage }, { status: 503 });
+		try { return await askAdmitted(chatId, input, controller); }
+		finally { release(); }
+	}
+
+	async function askAdmitted(chatId: string, input: SideAskInput, controller: AbortController): Promise<Response> {
 		await deps.beforeAsk?.(chatId);
+		if (controller.signal.aborted) return Response.json({ error: drainingMessage }, { status: 503 });
 		const initial = deps.chatStore.getChat(chatId);
 		if (!initial) return Response.json({ error: "Unknown chat" }, { status: 404 });
 		const engine = await deps.engineFor(initial);
+		if (controller.signal.aborted) return Response.json({ error: drainingMessage }, { status: 503 });
 		if (engine instanceof Response) return engine;
 		// No awaits between reading, deduplicating, saving and registration.
 		const record = deps.chatStore.getChat(chatId);
@@ -184,10 +195,13 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 			? current.map((entry) => entry.id === thread.id ? thread : entry) : [...current, thread]);
 		if (!stored) return Response.json({ error: "Unknown chat" }, { status: 404 });
 		const run: SideRun = {
-			controller: new AbortController(), text: "", answerId: newMessageId(), updatedAt: new Date().toISOString(),
+			controller, text: "", answerId: newMessageId(), updatedAt: new Date().toISOString(),
 			model: `${engine.model.provider}:${engine.model.id}`, operationId: input.requestId,
 			listeners: new Set(), settled: Promise.resolve(),
 		};
+		// Transfer ownership to the streaming answer before ask returns.
+		const release = acquireProgressActor(() => controller.abort());
+		if (!release) return Response.json({ error: drainingMessage }, { status: 503 });
 		runs.set(key, run);
 		const broadcast = (event: SideStreamEvent) => {
 			for (const listener of [...run.listeners]) { try { listener(event); } catch { /* detached view */ } }
@@ -229,7 +243,7 @@ export function createSideChatService(deps: SideChatDeps): SideChatService {
 				if (settledThread) broadcast({ type: "done", thread: settledThread });
 				run.listeners.clear();
 			}
-		})();
+		})().finally(release);
 		return responseFor(chatId, thread, run);
 	}
 

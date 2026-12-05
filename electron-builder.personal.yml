@@ -1,0 +1,17 @@
+extends: ./electron-builder.yml
+
+# Keep the existing app name and user-data identity. Label the downloads.
+publish: null
+mac:
+  target: dmg
+  identity: "-"
+  hardenedRuntime: false
+  notarize: false
+  artifactName: "LearnHarness-Sync-${version}-mac-${arch}.${ext}"
+win:
+  artifactName: "LearnHarness-Sync-${version}-windows-${arch}-setup.${ext}"
+nsis:
+  differentialPackage: false
+dmg:
+  title: "LearnHarness Sync ${version}"
+  writeUpdateInfo: false

@@ -1,3 +1,4 @@
+import { acquireProgressActor, drainingMessage } from "../../agent/progress-actors.ts";
 import type { Agent, AgentEvent, AgentMessage } from "@earendil-works/pi-agent-core";
 import { ToolCallIdUniquifier } from "./call-ids.ts";
 import type { ChatGPTRequestCycle } from "../../agent/chatgpt-request-cycle.ts";
@@ -270,10 +271,20 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 			closeAll();
 		}
 	};
-	requestCycle?.bindRelease(handle);
-	agent.subscribe((event) => {
-		if (!requestCycle?.hold(event)) handle(event);
-	});
+	const abort = () => {
+		if (settled) return;
+		sawAbort = true;
+		requestCycle?.abort();
+		agent.abort();
+	};
+	const release = acquireProgressActor(abort);
+	if (!release) throw new Error(drainingMessage);
+	try {
+		requestCycle?.bindRelease(handle);
+		agent.subscribe((event) => {
+			if (!requestCycle?.hold(event)) handle(event);
+		});
+	} catch (error) { release(); throw error; }
 
 	void (async () => {
 		try {
@@ -305,7 +316,7 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 			settleWith();
 			closeAll();
 		}
-	})();
+	})().finally(release);
 
 	return {
 		subscribe() {
@@ -356,12 +367,7 @@ export function runPiTurn(spec: PiTurnSpec): PiTurnHandle {
 			});
 			return stream;
 		},
-		abort() {
-			if (settled) return;
-			sawAbort = true;
-			requestCycle?.abort();
-			agent.abort();
-		},
+		abort,
 	};
 }
 

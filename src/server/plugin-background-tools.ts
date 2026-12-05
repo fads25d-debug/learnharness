@@ -1,4 +1,5 @@
 /** Native ack-now/result-steer-later adapter. Workers own execution and canonical outcomes. */
+import { acquireProgressActor, drainingMessage, progressDraining } from "../agent/progress-actors.ts";
 import { createHash } from "node:crypto";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { Static, TSchema } from "typebox";
@@ -31,10 +32,14 @@ function abortable<T>(run: () => T | Promise<T>, signal: AbortSignal): Promise<T
 	return new Promise((resolve, reject) => {
 		const aborted = () => { signal.removeEventListener("abort", aborted); reject(new Error("Background operation wait aborted: plugin disabled or operation cancelled")); };
 		if (signal.aborted) { aborted(); return; }
+		// Abort detaches the public wait, but the author's callback can
+		// keep running. Its own lease follows the original promise.
+		const release = acquireProgressActor(aborted);
+		if (!release) { reject(new Error(drainingMessage)); return; }
 		signal.addEventListener("abort", aborted, { once: true });
 		try {
-			Promise.resolve(run()).then((value) => { signal.removeEventListener("abort", aborted); resolve(value); }, (error: unknown) => { signal.removeEventListener("abort", aborted); reject(error); });
-		} catch (error) { signal.removeEventListener("abort", aborted); reject(error); }
+			Promise.resolve(run()).finally(release).then((value) => { signal.removeEventListener("abort", aborted); resolve(value); }, (error: unknown) => { signal.removeEventListener("abort", aborted); reject(error); });
+		} catch (error) { release(); signal.removeEventListener("abort", aborted); reject(error); }
 	});
 }
 /** Strict finite JSON snapshot: unsupported data is formatting failure, not storage failure. */
@@ -89,6 +94,7 @@ export function createPluginBackgroundTool<T extends TSchema>(deps: PluginBackgr
 	return { ...native, execute: async (toolCallId, input, executionSignal) => {
 		const known = jobStore.findJobByToolCallId(context.chatId, toolCallId);
 		if (known) return acknowledge(known);
+		if (progressDraining()) throw new Error(drainingMessage);
 		const preacceptSignal = executionSignal ? AbortSignal.any([executionSignal, deps.signal]) : deps.signal;
 		if (preacceptSignal.aborted) throw new Error("Background tool call aborted: plugin disabled or operation cancelled");
 		if (!deps.isActive()) throw new Error("Plugin is disabled");
@@ -104,20 +110,24 @@ export function createPluginBackgroundTool<T extends TSchema>(deps: PluginBackgr
 		if (accepted) return acknowledge(accepted);
 		if (preacceptSignal.aborted) throw new Error("Background tool call aborted before worker dispatch: plugin disabled or operation cancelled");
 		if (!deps.isActive()) throw new Error("Plugin disabled before worker dispatch");
+		const controller = new AbortController();
+		const release = acquireProgressActor(() => controller.abort());
+		if (!release) throw new Error(drainingMessage);
 		// After durable acceptance, the task is detached from the calling turn's
 		// executionSignal: only END and the plugin/worker lifetime own it.
 		// start accepts synchronously; ALL execution is deferred to a microtask.
 		// Acceptance + fully linked job persistence have no yield between them.
-		snapshot ??= workers.start(workerId, { ...options!, requestId, purpose: "background" });
+		try { snapshot ??= workers.start(workerId, { ...options!, requestId, purpose: "background" }); }
+		catch (error) { release(); throw error; }
 		let job: JobRecord;
 		try {
 			job = jobStore.createJob({ kind: "plugin", chatId: context.chatId, toolCallId, input, activity: snapshot.activity ?? snapshot.status, plugin: {
 				pluginId: deps.pluginId, toolName: definition.name, workerId, requestId,
 				taskId: snapshot.id, input, label: definition.label,
 			} });
-		} catch (error) { workers.cancel(snapshot.id); throw error; }
-		const controller = new AbortController();
+		} catch (error) { release(); workers.cancel(snapshot.id); throw error; }
 		deps.registerAbort(job.id, controller);
+		const close = () => { deps.unregisterAbort(job.id); release(); };
 		let terminal = false;
 		let unsubscribe: (() => void) | undefined;
 		controller.signal.addEventListener("abort", () => { if (!terminal) workers.cancel(snapshot.id); }, { once: true });
@@ -163,7 +173,7 @@ export function createPluginBackgroundTool<T extends TSchema>(deps: PluginBackgr
 					deliver(saved, saved.result as PluginBackgroundResult, deps);
 				} else await notifyFailure(job, `Background result persistence failed: ${reason(error)}`, deps);
 			}
-			finally { deps.unregisterAbort(job.id); }
+			finally { close(); }
 		};
 		try {
 			const update = (task: PluginTaskRecord) => {
@@ -180,14 +190,17 @@ export function createPluginBackgroundTool<T extends TSchema>(deps: PluginBackgr
 				terminal = true;
 				unsubscribe?.();
 				try { await notifyFailure(job, `Worker outcome unavailable: ${reason(error)}`, deps); }
-				finally { deps.unregisterAbort(job.id); }
+				finally { close(); }
 			}).catch((error: unknown) => { console.error(`[plugin job ${job.id}] outcome delivery failed:`, error); });
 			update(workers.get(snapshot.id));
 			if (terminal) unsubscribe();
 		} catch (error) {
 			// A linkage/subscription failure is not a worker failure.
 			unsubscribe?.();
-			void notifyFailure(job, `Worker dispatch linkage failed: ${reason(error)}`, deps).finally(() => deps.unregisterAbort(job.id));
+			if (!terminal) {
+				terminal = true;
+				void notifyFailure(job, `Worker dispatch linkage failed: ${reason(error)}`, deps).finally(close);
+			}
 		}
 		return acknowledge(job);
 	} };
@@ -197,6 +210,8 @@ export function createPluginBackgroundTool<T extends TSchema>(deps: PluginBackgr
 export async function recoverPluginBackgroundJob(job: JobRecord, deps: PluginBackgroundRecoveryDeps): Promise<void> {
 	if (job.kind !== "plugin" || (job.status !== "running" && !(job.delivery?.kind === "result" && job.delivery.status === "pending"))) return;
 	const controller = new AbortController();
+	const release = acquireProgressActor(() => controller.abort());
+	if (!release) return;
 	deps.registerAbort(job.id, controller);
 	try {
 		let result = job.result as PluginBackgroundResult | undefined;
@@ -224,5 +239,5 @@ export async function recoverPluginBackgroundJob(job: JobRecord, deps: PluginBac
 	} catch (error) {
 		// An unreadable task might have completed. Never fabricate an outcome.
 		await notifyFailure(job, `Plugin job recovery failed: ${reason(error)}`, deps);
-	} finally { deps.unregisterAbort(job.id); }
+	} finally { deps.unregisterAbort(job.id); release(); }
 }

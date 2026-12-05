@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test, type TestContext } from "node:test";
 import { createPluginHost, type PluginHostDependencies } from "../src/server/plugin-host.ts";
+import { acquireProgressActor, drainProgressActors, enableProgressActorTracking, resumeProgressActors } from "../src/agent/progress-actors.ts";
 import type { PluginBackendContext } from "../src/core/plugins.ts";
 
 function fixture(t: TestContext) {
@@ -70,6 +71,42 @@ test("reserved IDs cannot be shadowed even with missing/invalid core code; confl
 	assert.equal(fs.existsSync(path.join(f.directory, "official", "data")), false);
 	fs.rmSync(path.join(f.directory, "official"), { recursive: true }); await f.host.refresh();
 	assert.deepEqual(f.host.conflicts().map(p => p.id), ["missing"]);
+});
+
+test("core retirement joins a returned cleanup and the cleanup it registers after invalidation", async t => {
+	const f = fixture(t);
+	let entered!: () => void, nested!: () => void, unblock!: () => void;
+	const started = new Promise<void>(r => { entered = r; });
+	const registered = new Promise<void>(r => { nested = r; });
+	const finish = new Promise<void>(r => { unblock = r; });
+	const createServices = f.deps.createServices;
+	f.deps.createServices = info => ({ ...createServices(info), learning: { entered, nested, finish } as unknown as PluginBackendContext["learning"] });
+	f.pkg("official", "core", `
+		exports.activate = async ctx => {
+			ctx.learning.entered();
+			await new Promise(resolve => ctx.signal.addEventListener("abort", resolve, { once: true }));
+			return async () => {
+				await Promise.resolve();
+				ctx.cleanup(async () => {
+					ctx.learning.nested();
+					await ctx.learning.finish;
+					require("node:fs").writeFileSync(require("node:path").join(ctx.dataDirectory, "settled"), "final");
+				});
+			};
+		};`);
+	await f.host.initialize();
+	const activation = f.host.setEnabled("official", true);
+	await started;
+	enableProgressActorTracking();
+	const release = acquireProgressActor(() => { void f.host.dispose().then(release); })!;
+	try {
+		const draining = drainProgressActors(10);
+		await registered;
+		assert.equal(await draining, false, "retirement cannot acknowledge while a nested cleanup owns a write");
+		unblock();
+		assert.equal(await drainProgressActors(1000), true);
+		assert.equal(fs.readFileSync(path.join(f.core.dataDirectory, "official", "settled"), "utf8"), "final");
+	} finally { unblock(); await Promise.all([activation, f.host.dispose()]); resumeProgressActors(); }
 });
 
 test("core provenance/configuration is captured, and replacing the core root with a symlink revokes assets", async t => {

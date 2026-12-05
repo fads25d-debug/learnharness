@@ -1,3 +1,4 @@
+import { acquireProgressActor } from "../agent/progress-actors.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -82,7 +83,7 @@ interface Activation {
 	problems: Map<string, NativePluginProblemDefinition>;
 	ready: boolean;
 	pending?: Promise<PluginCleanup | void>;
-	lateCleanups: Set<Promise<void>>;
+	pendingCallbacks: Set<Promise<void>>;
 }
 interface Package {
 	info: PluginInfo;
@@ -238,11 +239,30 @@ export function createPluginHost(deps: PluginHostDependencies) {
 		activation.problems.clear();
 		activation.controller.abort();
 	}
+	function runActivationCallback(activation: Activation, callback: () => void | Promise<void>, release?: () => void) {
+		try {
+			// Start synchronously to preserve event delivery and immediate cleanup.
+			const task = Promise.resolve(callback()).catch(() => {});
+			activation.pendingCallbacks.add(task);
+			void task.then(() => { activation.pendingCallbacks.delete(task); release?.(); });
+		} catch { release?.(); } // Isolate plugin callbacks.
+	}
 	async function runCleanups(activation: Activation): Promise<string[]> {
 		const failures: string[] = [];
 		for (const cleanup of activation.cleanups.splice(0).reverse()) {
 			try { await cleanup(); } catch (e) { failures.push(errorText(e)); }
 		}
+		// An interrupted community backend can return a cleanup after its
+		// activation signal aborts.
+		if (activation.pending) {
+			try {
+				const late = await activation.pending;
+				if (typeof late === "function") await late();
+			} catch (error) { failures.push(errorText(error)); }
+		}
+		// An event listener or cleanup may register more cleanup as it
+		// settles. Only an empty generation can relinquish its data directory.
+		while (activation.pendingCallbacks.size) await Promise.all([...activation.pendingCallbacks]);
 		return failures;
 	}
 	async function deactivate(pkg: Package): Promise<string[]> {
@@ -270,15 +290,6 @@ export function createPluginHost(deps: PluginHostDependencies) {
 		delete pkg.contributionWarning;
 		void (async () => {
 			const failures = await runCleanups(activation);
-			// An interrupted backend may return a cleanup after its signal aborts.
-			// It belongs to this retirement, not to a replacement generation.
-			if (activation.pending) {
-				try {
-					const late = await activation.pending;
-					if (typeof late === "function") await late();
-				} catch (error) { failures.push(errorText(error)); }
-			}
-			while (activation.lateCleanups.size) await Promise.all([...activation.lateCleanups]);
 			delete pkg.retiring;
 			pkg.info.status = failure || failures.length || pkg.blocked ? "error" : "disabled";
 			pkg.info.error = [failure, ...failures.map(value => `Cleanup: ${value}`), pkg.restart, pkg.blocked ? pkg.info.error : undefined].filter(Boolean).join("; ") || undefined;
@@ -303,19 +314,13 @@ export function createPluginHost(deps: PluginHostDependencies) {
 		}
 		const manifest = pkg.info.manifest;
 		pkg.everActivated = true;
-		const activation: Activation = { controller: new AbortController(), cleanups: [], handlers: new Map(), instructions: new Set(), tools: new Set(), questions: new Map(), problems: new Map(), ready: false, lateCleanups: new Set() };
+		const activation: Activation = { controller: new AbortController(), cleanups: [], handlers: new Map(), instructions: new Set(), tools: new Set(), questions: new Map(), problems: new Map(), ready: false, pendingCallbacks: new Set() };
 		pkg.activation = activation;
 		const requireLive = () => { if (!live(pkg, activation)) throw new Error("Plugin activation is no longer active"); };
 		const cleanup = (fn: PluginCleanup) => {
 			if (typeof fn !== "function") throw new Error("Plugin cleanup must be a function");
 			if (live(pkg, activation)) activation.cleanups.push(fn);
-			else {
-				try {
-					const task = Promise.resolve(fn()).catch(() => {});
-					activation.lateCleanups.add(task);
-					void task.then(() => activation.lateCleanups.delete(task));
-				} catch { /* Late cleanup still gets a chance to release resources. */ }
-			}
+			else runActivationCallback(activation, fn);
 		};
 		try {
 			if (manifest.backend) {
@@ -389,7 +394,9 @@ export function createPluginHost(deps: PluginHostDependencies) {
 							let subscribed = true;
 							const unsubscribe = deps.subscribeEvents?.(event => {
 								if (!subscribed || !live(pkg, activation)) return;
-								try { Promise.resolve(listener(event)).catch(() => {}); } catch { /* Isolate plugin listeners. */ }
+								const release = acquireProgressActor(() => {});
+								if (!release) return;
+								runActivationCallback(activation, () => listener(event), release);
 							});
 							const off = () => { if (subscribed) { subscribed = false; unsubscribe?.(); } };
 							cleanup(off); return off;

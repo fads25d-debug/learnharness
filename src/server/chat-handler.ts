@@ -1,3 +1,4 @@
+import { acquireProgressActor, drainingMessage } from "../agent/progress-actors.ts";
 import type { Usage } from "@earendil-works/pi-ai";
 import {
 	createPracticeAgent,
@@ -234,7 +235,22 @@ export async function handleChatInput(
 	buildAgent?: (opts: AgentBuildOptions & { teaching: boolean }) => TeachingAgent,
 	sideContext: Pick<SideChatService, "snapshot"> = sideChats,
 ): Promise<Response> {
+	const controller = new AbortController();
+	const release = acquireProgressActor(() => controller.abort());
+	if (!release) return Response.json({ error: drainingMessage }, { status: 503 });
+	try { return await handleAdmittedChatInput(chatId, input, buildAgent, sideContext, controller.signal); }
+	finally { release(); }
+}
+
+async function handleAdmittedChatInput(
+	chatId: string,
+	input: TurnInput,
+	buildAgent: ((opts: AgentBuildOptions & { teaching: boolean }) => TeachingAgent) | undefined,
+	sideContext: Pick<SideChatService, "snapshot">,
+	preflight: AbortSignal,
+): Promise<Response> {
 	await reconcilePluginQuestionCompatibility(stores.chatStore, chatId);
+	if (preflight.aborted) return Response.json({ error: drainingMessage }, { status: 503 });
 	const initialRecord = stores.chatStore.getChat(chatId);
 	if (!initialRecord) {
 		return Response.json({ error: "Unknown chat" }, { status: 404 });
@@ -400,6 +416,7 @@ export async function handleChatInput(
 	};
 	const sideBudgetError = () => new Error(SIDE_CONTEXT_BUDGET_ERROR);
 	const beforeCompaction = record.messages;
+	if (preflight.aborted) return Response.json({ error: drainingMessage }, { status: 503 });
 	await ensureCompacted(
 		{
 			chatStore: stores.chatStore,
@@ -479,6 +496,7 @@ export async function handleChatInput(
 		} catch { return false; }
 		return true;
 	};
+	if (preflight.aborted) return Response.json({ error: drainingMessage }, { status: 503 });
 	if (!submissionIsCurrent()) return staleSubmission();
 	// Recompute Retry eligibility on current truth, still before beginTurn.
 	// A compaction marker or another writer may have landed during awaits.
@@ -860,7 +878,7 @@ export async function handleChatInput(
 			},
 			onSettleError: settlementErrorText,
 			onSettleFailure: (error, reportedErrorText) => {
-				if (preparation && !preparation.isCurrent()) return;
+				if (preparation && !preparation.isCurrent()) { preparation.finish(); return; }
 				// POST only acknowledges acceptance; the submitter may attach
 				// after this turn has already failed and left the registry.
 				rememberTurnFailure(chatId, reportedErrorText ?? settlementErrorText(error));
@@ -875,7 +893,7 @@ export async function handleChatInput(
 				settleSteers(chatId, persisted, true, constructed);
 			},
 			onFinish: (turnMessages, isAborted) => {
-				if (preparation && !preparation.isCurrent()) return;
+				if (preparation && !preparation.isCurrent()) { preparation.finish(); return; }
 				// Wave B: append only messages past the temporary agent prefix.
 				// Retry's saved record still includes its earlier failed attempts.
 				// Unadmitted reference entries cannot become delivery watermarks

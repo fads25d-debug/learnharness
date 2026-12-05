@@ -57,6 +57,7 @@
  * be a different object in each).
  */
 
+import { acquireProgressActor, progressDraining } from "../agent/progress-actors.ts";
 import {
 	buildAbortSteer,
 	buildJobFailureSteer,
@@ -492,10 +493,14 @@ async function pump(chatId: string): Promise<void> {
 	if (!chatId) return;
 	const s = state();
 	if (s.pumping.has(chatId)) return;
+	const controller = new AbortController();
+	const release = acquireProgressActor(() => controller.abort());
+	if (!release) return;
 	s.pumping.add(chatId);
 	let parked = false;
 	try {
 		for (let attempt = 0; ; ) {
+			if (controller.signal.aborted) return;
 			const queue = s.queues.get(chatId);
 			if (!queue || queue.length === 0) {
 				s.queues.delete(chatId);
@@ -541,7 +546,7 @@ async function pump(chatId: string): Promise<void> {
 				}
 				if (handable.length > 0) {
 					await delay(POLL_MS);
-					await waitForIdle(chatId);
+					await waitForIdle(chatId, controller.signal);
 					continue;
 				}
 			}
@@ -549,7 +554,8 @@ async function pump(chatId: string): Promise<void> {
 			// VEHICLE 2 — THE IDLE WAKE: one server-side turn carrying EVERY
 			// pending marker as its input appends (the handler write-ahead
 			// persists them under the wake's own turn claim).
-			await waitForIdle(chatId);
+			await waitForIdle(chatId, controller.signal);
+			if (controller.signal.aborted) return;
 
 			// Re-fetch AFTER the gates open — waitForIdle can wait out a quiz
 			// answer (minutes), and sending the pre-wait snapshot would clobber
@@ -628,12 +634,13 @@ async function pump(chatId: string): Promise<void> {
 		}
 	} finally {
 		s.pumping.delete(chatId);
+		release();
 		// A steer may have arrived between the last check and the finally —
 		// restart the pump rather than strand it. Entries already handed to
 		// a live run are NOT stragglers (settleSteers owns their resurrection)
 		// — restarting for them would just park in waitForIdle forever.
 		const q = state().queues.get(chatId) ?? [];
-		if (!parked && automaticFollowUpAllowed(chatId, state().liveAgents.get(chatId)) && q.some((e) => e.handedTo === undefined && !e.waking && !e.deferred)) void pump(chatId);
+		if (!progressDraining() && !parked && automaticFollowUpAllowed(chatId, state().liveAgents.get(chatId)) && q.some((e) => e.handedTo === undefined && !e.waking && !e.deferred)) void pump(chatId);
 	}
 }
 
@@ -723,8 +730,8 @@ function restorePendingDeliveries(chatId: string): void {
  * the learner may take arbitrarily long to answer, and that is correct —
  * the steer fires right after their answer turn completes.
  */
-async function waitForIdle(chatId: string): Promise<void> {
-	for (;;) {
+async function waitForIdle(chatId: string, signal: AbortSignal): Promise<void> {
+	while (!signal.aborted) {
 		const record = stores.chatStore.getChat(chatId);
 		if (!record || !(state().queues.get(chatId) ?? []).some((entry) => !entry.waking && !entry.deferred && !entry.handedTo)) return;
 		const blocked = isTurnRunning(chatId) || hasUnresolvedQuestion(record.messages);
@@ -763,6 +770,7 @@ const SWEEP_THROTTLE_MS = 30_000;
 /** Re-run a job's sub-agent loop — exposed for the sweep's tests (the
  *  /api/jobs poll is its only production caller, disabled under NODE_ENV=test). */
 export function recoverStaleJobs(): void {
+	if (progressDraining()) return;
 	const s = state();
 	const now = Date.now();
 	if (now - s.lastSweepAt < SWEEP_THROTTLE_MS) return;
@@ -818,6 +826,7 @@ function restoreProbeHandoff(chatId: string, messages: LhMessage[]): QueuedSteer
 
 /** The /api/jobs entry: job list for the client poll (+ lazy recovery). */
 export function listJobs(chatId: string): JobRecord[] {
+	if (progressDraining()) return stores.jobStore.listJobs(chatId);
 	const record = stores.chatStore.getChat(chatId);
 	if (record && restoreProbeHandoff(chatId, record.messages)) {
 		restorePendingDeliveries(chatId);

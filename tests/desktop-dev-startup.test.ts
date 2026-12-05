@@ -15,6 +15,7 @@ const mainFile = fileURLToPath(new URL("../electron/main.cjs", import.meta.url))
 const mainSource = readFileSync(mainFile, "utf8"), mainRequire = createRequire(mainFile);
 type Options = { signal?: AbortSignal; timeoutMs?: number; retryMs?: number };
 const waitForDevServer = (url: string, options?: Options): Promise<void> => mainRequire("./dev-server-readiness.cjs").waitForDevServer(url, options);
+const waitForOwnedServer = (url: string, options?: Options): Promise<void> => mainRequire("./dev-server-readiness.cjs").waitForOwnedServer(url, options);
 const short = { timeoutMs: 200, retryMs: 10 };
 async function endpoint(reply: http.RequestListener, test: (url: string, idle: () => Promise<void>) => Promise<void>) {
 	const server = http.createServer(reply), sockets = new Set<Socket>();
@@ -66,6 +67,30 @@ describe("development server readiness", () => {
 			const start = Date.now();
 			await assert.rejects(waitForDevServer(url, short), /Development server .* did not respond within 200ms/);
 			assert.ok(Date.now() - start < 2000); await idle(); await delay(40); assert.equal(requests, 1);
+		});
+	});
+	it("consumes a streamed readiness response before resolving", async () => {
+		let release!: () => void, started!: () => void;
+		const received = new Promise<void>(resolve => { started = resolve; });
+		await endpoint((_req, res) => {
+			res.write("first piece");
+			release = () => res.end("final piece");
+			started();
+		}, async (url, idle) => {
+			let ready = false;
+			const waiting = waitForOwnedServer(url, { timeoutMs: 2000 }).then(() => { ready = true; });
+			await received;
+			await delay(40);
+			assert.equal(ready, false, "the readiness request must stay open for its response body");
+			release();
+			await waiting;
+			await idle();
+		});
+	});
+	it("bounds a readiness response that starts but never finishes", async () => {
+		await endpoint((_req, res) => { res.write("incomplete"); }, async (url, idle) => {
+			await assert.rejects(waitForOwnedServer(url, short), /Learning server .* did not respond within 200ms/);
+			await idle();
 		});
 	});
 	it("times out a refused connection with an actionable endpoint and last cause", async () => {

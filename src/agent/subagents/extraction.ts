@@ -1,3 +1,4 @@
+import { acquireProgressActor, drainingMessage } from "../progress-actors.ts";
 import * as crypto from "node:crypto";
 import type { Usage } from "@earendil-works/pi-ai";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
@@ -1287,6 +1288,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			const settled: PromiseSettledResult<EmissionStats>[] = [];
 			for (const [batchIndex, batch] of batches.entries()) {
 				const part = batches.length > 1 ? { i: batchIndex + 1, n: batches.length } : undefined;
+				let batchSignal: AbortSignal | undefined;
 				try {
 					settled.push({
 						status: "fulfilled",
@@ -1299,6 +1301,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 								messages.filter((m) => messageViewLines(m, m.id, failedOutputCalls).length > 0).map((m) => m.id),
 							);
 							setPhase(jobKey, "extracting", "chat", undefined, part);
+							batchSignal = runningExtractions.get(jobKey)!.controller.signal;
 							const findings = await extract(jobKey, chatId, view, batchIds);
 							// Audit through merge is one process-wide critical section.
 							return withAuditLock(jobKey, "chat", undefined, async () => {
@@ -1333,6 +1336,9 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 					// A source-wide abort must not mint any later un-aborted jobs.
 					if (err instanceof Error && err.name === "AbortError") break;
 				}
+				// Usage persistence may replace AbortError with a storage error.
+				// Report that error but keep the original cancellation fence.
+				if (batchSignal?.aborted) break;
 			}
 			const stats = aggregateJobs(chatId, settled);
 			const nonAbortFailures = settled.filter(
@@ -1367,6 +1373,8 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 
 	async function startExtraction(chatId: string): Promise<StartChatExtractionResult> {
 		if (inFlight.has(chatId)) return { status: "already_running" };
+		const release = acquireProgressActor(() => abortExtraction(chatId));
+		if (!release) return { status: "cancelled" };
 		inFlight.add(chatId);
 		const t0 = performance.now();
 		let handedOff = false;
@@ -1418,7 +1426,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 				batches,
 				t0,
 			});
-			return { status: "started", done };
+			return { status: "started", done: done.finally(release) };
 		} catch (err) {
 			if (preparing?.controller.signal.aborted) return { status: "cancelled" };
 			if (!(err instanceof ModelsNotConfiguredError) && !(err instanceof ProviderKeyMissingError)) {
@@ -1433,6 +1441,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 				inFlight.delete(chatId);
 				clearChatRunningEntries(chatId);
 				emit("activity-changed", {});
+				release();
 			}
 		}
 	}
@@ -1635,6 +1644,8 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 		const id = `src_${crypto.createHash("sha256").update(input.filePath).digest("hex").slice(0, 12)}`;
 		// Acquire BEFORE placement and source upsert: overlapping contents must not alter metadata.
 		if (inFlight.has(id)) throw new NotesImportError("busy", { nodes: 0, chains: 0 }, "This file is already being imported. Try again when it finishes.");
+		const release = acquireProgressActor(() => abortExtraction(id));
+		if (!release) throw new NotesImportError("aborted", { nodes: 0, chains: 0 }, drainingMessage);
 		inFlight.add(id);
 		try {
 			// Catalog preparation is part of the SAME source exclusion, before
@@ -1669,6 +1680,7 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 		} finally {
 			inFlight.delete(id);
 			finishExtraction(id); // includes unadmitted preparation and empty files
+			release();
 		}
 	}
 

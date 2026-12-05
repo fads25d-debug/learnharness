@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { acquireProgressActor, drainingMessage, progressDraining } from "../agent/progress-actors.ts";
 import * as path from "node:path";
 import { PATHS, GRAPH_FORMAT_FILE, RENDER_SETTINGS_FILE } from "../../config.ts";
 import packageJson from "../../package.json";
@@ -33,7 +34,7 @@ const core = {
 };
 const coreData = { directory: core.dataDirectory, ids: core.ids };
 type Host = ReturnType<typeof createPluginHost>;
-interface Runtime { host: Host; ready: Promise<void> }
+interface Runtime { host: Host; ready: Promise<void>; retiring?: Promise<void> }
 interface PluginGlobal { __lhPlugins?: Runtime }
 
 /** Single composition for every Next entry. Importing this module does not load
@@ -41,6 +42,7 @@ interface PluginGlobal { __lhPlugins?: Runtime }
 function runtime(): Runtime {
 	const global = globalThis as typeof globalThis & PluginGlobal;
 	if (global.__lhPlugins) return global.__lhPlugins;
+	if (progressDraining()) throw new Error(drainingMessage);
 	const learning = createPluginLearningData({
 		directory: PATHS.data, chatStore: stores.chatStore, graphStore: stores.graphStore,
 		isBusy: isTurnRunning, isCompacting: compactionInFlight,
@@ -101,15 +103,30 @@ function runtime(): Runtime {
 		// List and Off stay available during asynchronous saved community activation.
 		await host.initialize({ backgroundCommunity: true });
 	});
-	global.__lhPlugins = { host, ready };
-	return global.__lhPlugins;
+	const instance: Runtime = { host, ready };
+	global.__lhPlugins = instance;
+	// Host retirement revokes all activation signals and joins the
+	// management queue, community activation and registered cleanups.
+	const release = acquireProgressActor(() => {
+		if (instance.retiring) return;
+		instance.retiring = Promise.all([host.dispose(), ready.catch(() => {})]).then(() => {
+			if (global.__lhPlugins === instance) delete global.__lhPlugins;
+			release?.();
+		});
+		// An unsuccessful retirement cannot certify safe shutdown.
+		void instance.retiring.catch(error => console.error("Plugin shutdown failed:", error));
+	});
+	return instance;
 }
 
 export async function initializePlugins(): Promise<void> { await runtime().ready; }
 export async function getPluginHost(): Promise<Host> {
-	const { host, ready } = runtime();
-	await ready;
-	return host;
+	if (progressDraining()) throw new Error(drainingMessage);
+	const instance = runtime();
+	await instance.ready;
+	if (progressDraining()) throw new Error(drainingMessage);
+	if (instance.retiring) { await instance.retiring; return getPluginHost(); }
+	return instance.host;
 }
 /** Await startup once; actual factories run synchronously during per-turn Agent construction. */
 export async function getPluginAgentContributions(): Promise<NonNullable<AgentBuildOptions["pluginContributions"]>> {

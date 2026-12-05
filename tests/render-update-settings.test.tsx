@@ -112,6 +112,15 @@ describe("General update rows", () => {
 		assert.equal(q(host, "row-auto-update"), null); assert.equal(b.calls.check, 0);
 	});
 
+	it("explains the personal build update policy in General with no upstream controls", async () => {
+		const b = bridge(state({ status: "disabled", disabledReason: "personal-build" }));
+		const host = await mount(<UpdateSettings {...props} />);
+		assert.match(q(host, "update-status")?.textContent ?? "", /upstream updates are disabled.*personal build/i);
+		assert.equal(q(host, "toggle-auto-update"), null);
+		assert.equal(q(host, "update-check"), null);
+		assert.equal(b.calls.check, 0);
+	});
+
 	it("idle shows two rows and clear consequences; opening Settings never checks", async () => {
 		const b = bridge(); const seen: boolean[] = [];
 		const host = await mount(<UpdateSettings {...props} onAutoUpdateChange={value => seen.push(value)} />);

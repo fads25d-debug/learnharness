@@ -10,6 +10,7 @@ export type UpdateState = {
 	status: "idle" | "checking" | "downloading" | "up-to-date" | "downloaded" | "error" | "disabled";
 	version: string | null;
 	revision: number;
+	disabledReason?: "personal-build";
 };
 
 export const APP_VERSION = process.env.LH_VERSION ?? "";
@@ -46,6 +47,9 @@ export function useUpdateState() {
 
 export function updateStatusText(state: UpdateState | null): string | null {
 	switch (state?.status) {
+		case "disabled": return state.disabledReason === "personal-build"
+			? "Upstream updates are disabled for this personal build. Install a verified LearnHarness Progress Sync release to update."
+			: null;
 		case "checking": return "Checking for updates…";
 		case "downloading": return state.version ? `Downloading version ${state.version}…` : "Downloading an update…";
 		case "up-to-date": return "No newer version was found at the last check.";

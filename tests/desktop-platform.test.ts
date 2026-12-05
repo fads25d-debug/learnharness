@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { describe, it } from "node:test";
@@ -134,7 +134,7 @@ describe("desktop appearance boot and IPC", () => {
 		};
 		runInNewContext(mainSource, context, { filename: mainFile });
 		await runInNewContext("main()", context);
-		assert.equal(bootDirectory, "/fixture/server-data");
+		assert.equal(bootDirectory, resolve("/fixture/server-data"));
 		assert.equal(nativeTheme.themeSource, "light");
 		const win = windows[0]!;
 		assert.equal(win.options.backgroundColor, "#faf9f5");
@@ -157,7 +157,7 @@ describe("desktop appearance boot and IPC", () => {
 		await openFolder(trusted, "/fixture/ignored-renderer-path");
 		isDirectory = false;
 		await assert.rejects(openFolder(trusted), /Could not open/);
-		assert.deepEqual(opened, ["/fixture/server-data/plugins"]);
+		assert.deepEqual(opened, [join(resolve("/fixture/server-data"), "plugins")]);
 	});
 });
 
@@ -170,9 +170,19 @@ describe("desktop window chrome", () => {
 		assert.equal(options.autoHideMenuBar, undefined);
 	});
 
+	it("the Windows sync build shows its native menu on an ordinary framed window", () => {
+		const options = windowOptions("win32");
+		assert.equal(options.autoHideMenuBar, false);
+		assert.equal(options.titleBarStyle, undefined);
+		assert.equal(options.titleBarOverlay, undefined);
+		assert.equal(options.webPreferences.contextIsolation, true);
+		assert.equal(options.webPreferences.sandbox, true);
+		assert.equal(options.webPreferences.nodeIntegration, false);
+	});
+
 	for (const platform of ["win32", "linux"]) {
-		it(`${platform} uses native-height right-side controls with an Alt-accessible menu`, () => {
-			const options = windowOptions(platform);
+		it(`${platform} development shell uses native-height right-side controls with an Alt-accessible menu`, () => {
+			const options = windowOptions(platform, { LH_DEV_URL: "http://localhost:3000" });
 			assert.equal(options.titleBarStyle, "hidden");
 			assert.deepEqual(options.titleBarOverlay, { color: "#141414", symbolColor: "#e5e5e5" });
 			assert.equal(Object.hasOwn(options.titleBarOverlay, "height"), false, "omit height so the OS selects its native default");
@@ -187,7 +197,7 @@ describe("desktop window chrome", () => {
 	it("the native chrome paints the active theme: Default dark until the renderer reports, then its mode and background", () => {
 		const dark = windowOptions("win32");
 		assert.equal(dark.backgroundColor, "#141414");
-		const light = windowOptions("win32", {}, { mode: "light", background: "#faf4ed" });
+		const light = windowOptions("linux", {}, { mode: "light", background: "#faf4ed" });
 		assert.deepEqual(light.titleBarOverlay, { color: "#faf4ed", symbolColor: "#1a1a1a" });
 		assert.equal(light.backgroundColor, "#faf4ed");
 		assert.equal(windowOptions("darwin", {}, { mode: "light" }).backgroundColor, "#f5f5f3");

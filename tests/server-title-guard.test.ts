@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
 
 const require = createRequire(import.meta.url);
@@ -101,7 +101,7 @@ async function serverLaunch(platform: string) {
 				launch = JSON.parse(JSON.stringify({ binary, args, options }));
 				return child;
 			},
-		} : mainRequire(id),
+		} : id === "./progress-sync/bridge.cjs" ? { authorizeServer: async () => {}, clearServerOwner() {} } : mainRequire(id),
 		process: { platform, argv: [], env: { FIXTURE: "kept" }, on() {}, execPath: "/fixture/LearnHarness", resourcesPath: "/fixture/resources with spaces" },
 		__dirname: path.dirname(mainFile),
 	};
@@ -116,9 +116,12 @@ describe("backend-only preload wiring and packaging", () => {
 			const launch = await serverLaunch(platform);
 			const entry = path.join("/fixture/resources with spaces", "server", "standalone", "server.js");
 			assert.equal(launch.binary, "/fixture/LearnHarness");
-			assert.deepEqual(launch.args, platform === "darwin"
-				? ["--require", path.join("/fixture/resources with spaces", "server-title-guard.cjs"), entry]
-				: [entry]);
+			const ingress = path.join("/fixture/resources with spaces", "progress-sync-ingress.cjs");
+			assert.deepEqual(launch.args, [
+				...(platform === "darwin" ? ["--require", path.join("/fixture/resources with spaces", "server-title-guard.cjs")] : []),
+				"--require", ingress, "--import", pathToFileURL(path.join("/fixture/resources with spaces", "progress-sync-owner.mjs")).href, entry,
+			]);
+			assert.equal(launch.options.env.LH_PROGRESS_SYNC_DESKTOP, "1");
 			assert.equal(launch.options.cwd, path.dirname(entry));
 			assert.equal(launch.options.env.NODE_OPTIONS, undefined, "do not add NODE_OPTIONS to the child environment");
 			assert.equal(launch.options.env.ELECTRON_RUN_AS_NODE, "1");

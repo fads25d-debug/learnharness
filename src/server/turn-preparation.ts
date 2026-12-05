@@ -4,6 +4,7 @@
  * through handoff; only the real teacher owns replay/events. View cancellation
  * never aborts preparation or another view.
  */
+import { acquireProgressActor } from "../agent/progress-actors.ts";
 import type { PiTurnHandle } from "./pi/ui-stream.ts";
 import { beginTurn, endTurn, handoffTurn, isTurnOwner } from "./turn-liveness.ts";
 import { registerTurn, runningTurn, settledTurnResponse, unregisterTurn } from "./turn-runs.ts";
@@ -90,7 +91,9 @@ export function claimPreparingTurn(chatId: string): TurnPreparation | null {
 		},
 	};
 
-	if (!beginTurn(chatId, owner)) return null;
+	const release = acquireProgressActor(() => outer.abort());
+	if (!release) return null;
+	if (!beginTurn(chatId, owner)) { release(); return null; }
 	registerTurn(chatId, outer);
 
 	const isCurrent = () => !finished && isTurnOwner(chatId, owner) && runningTurn(chatId) === outer;
@@ -119,6 +122,7 @@ export function claimPreparingTurn(chatId: string): TurnPreparation | null {
 			// including one admitted by a teacher TTL expiration.
 			endTurn(chatId, owner);
 			unregisterTurn(chatId, outer);
+			release();
 		},
 	};
 }
